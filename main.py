@@ -545,11 +545,32 @@ async def extract_track(query: str, is_video: bool, requested_by: int) -> Track:
             raise RuntimeError("Fallback search ke liye title nahi mila.")
         fb = {k: v for k, v in opts.items() if k not in ("cookiefile", "format", "default_search")}
         fb["format"] = "bestaudio/best"
+        # SoundCloud sirf HLS (.m3u8) deta hai jo VC engine sahi se nahi chalata,
+        # isliye file download karke local file chalate hain.
+        cache = DATA_DIR / "audio_cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        files = sorted(cache.glob("*"), key=lambda f: f.stat().st_mtime)
+        for old in files[:-15]:
+            old.unlink(missing_ok=True)
+        fb["outtmpl"] = str(cache / "%(id)s.%(ext)s")
         with yt_dlp.YoutubeDL(fb) as ydl:
-            info = ydl.extract_info(f"scsearch1:{q}", download=False)
+            info = ydl.extract_info(f"scsearch1:{q}", download=True)
             if not info:
                 raise RuntimeError("Fallback search khali aaya.")
-            return _to_track(info, False)  # SoundCloud sirf audio deta hai
+            if info.get("entries"):
+                info = next((e for e in info["entries"] if e), None)
+                if not info:
+                    raise RuntimeError("Fallback mein koi gaana nahi mila.")
+            path = None
+            for d in info.get("requested_downloads") or []:
+                path = d.get("filepath") or path
+            if not path or not Path(path).is_file():
+                path = ydl.prepare_filename(info)
+            if not Path(path).is_file():
+                raise RuntimeError("Downloaded audio file nahi mili.")
+            info = dict(info)
+            info["url"] = path
+            return _to_track(info, False)
 
     def _extract() -> Track:
         try:
