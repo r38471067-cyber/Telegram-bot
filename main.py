@@ -1,0 +1,1009 @@
+import asyncio
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import urllib.request
+from collections import defaultdict, deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+
+def ensure_pyrogram_errors_compat() -> None:
+    try:
+        import pyrogram.errors as pg_errors
+
+        if not hasattr(pg_errors, "GroupcallForbidden"):
+            class GroupcallForbidden(pg_errors.RPCError):
+                CODE = 403
+                NAME = "GROUPCALL_FORBIDDEN"
+
+            pg_errors.GroupcallForbidden = GroupcallForbidden  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
+ensure_pyrogram_errors_compat()
+
+import yt_dlp
+from pyrogram import Client, filters, idle
+from pyrogram.enums import ChatMemberStatus, ChatType
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pytgcalls import PyTgCalls
+from pytgcalls.types import AudioQuality, MediaStream, StreamEnded, Update, VideoQuality
+
+import config
+
+# ==================== PLATFORM EVENT LOOP POLICY ====================
+if sys.platform.startswith("win"):
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+# ==================== LOGGING ====================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+log = logging.getLogger("epic_music_bot")
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def get_api_id() -> int:
+    env_val = os.getenv("API_ID")
+    if env_val and env_val.isdigit():
+        return int(env_val)
+    return int(config.API_ID)
+
+
+def get_api_hash() -> str:
+    return os.getenv("API_HASH") or config.API_HASH
+
+
+def get_bot_token() -> str:
+    return os.getenv("BOT_TOKEN") or config.BOT_TOKEN
+
+
+def get_string_session() -> str:
+    return os.getenv("STRING_SESSION") or config.STRING_SESSION
+
+
+DB_NAME = os.getenv("DB_FILENAME") or getattr(config, "DB_FILENAME", "musicbot.db")
+JSON_NAME = os.getenv("AUTH_JSON_FILENAME") or getattr(config, "AUTH_JSON_FILENAME", "auth_backup.json")
+BRAND_TAG = os.getenv("BRAND_TAG") or getattr(config, "BRAND_TAG", "@epic_india")
+
+VOLUME_PATH = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+DATA_DIR = Path(VOLUME_PATH) if VOLUME_PATH else BASE_DIR
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+DB_PATH = DATA_DIR / DB_NAME
+JSON_PATH = DATA_DIR / JSON_NAME
+
+
+def resolve_cookies_file() -> Optional[str]:
+    env_cookie = os.getenv("YTDL_COOKIES_FILE") or getattr(config, "YTDL_COOKIES_FILE", "")
+    candidates: list[Path] = []
+    if env_cookie:
+        candidates.append(Path(env_cookie))
+    candidates.append(DATA_DIR / "cookies.txt")
+    candidates.append(BASE_DIR / "cookies.txt")
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def validate_config() -> None:
+    api_id = get_api_id()
+    api_hash = get_api_hash()
+    bot_token = get_bot_token()
+    string_session = get_string_session()
+
+    missing: list[str] = []
+    if not isinstance(api_id, int) or api_id <= 0:
+        missing.append("API_ID")
+    if not api_hash or "your_api_hash" in api_hash:
+        missing.append("API_HASH")
+    if not bot_token or "your_bot_token" in bot_token or ":" not in bot_token:
+        missing.append("BOT_TOKEN")
+    if not string_session or "your_pyrogram_session" in string_session:
+        missing.append("STRING_SESSION")
+    if missing:
+        raise ValueError(
+            "Ye credentials missing ya placeholder hain: " + ", ".join(missing)
+        )
+
+
+# ==================== DATABASE + JSON SYNC (GROUPS & AUTH IDS) ====================
+class AuthStore:
+    def __init__(self, db_path: Path, json_path: Path) -> None:
+        self.db_path = db_path
+        self.json_path = json_path
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.cur = self.conn.cursor()
+        self._init_schema()
+        self._restore_from_json_if_empty()
+        self.sync_json()
+
+    def _init_schema(self) -> None:
+        self.cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS known_groups (
+                chat_id INTEGER PRIMARY KEY
+            )
+            """
+        )
+        self.cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS auth_users (
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, user_id)
+            )
+            """
+        )
+        self.conn.commit()
+
+    def register_group(self, chat_id: int) -> None:
+        self.cur.execute(
+            "INSERT OR IGNORE INTO known_groups (chat_id) VALUES (?)",
+            (chat_id,),
+        )
+        self.conn.commit()
+        self.sync_json()
+
+    def add_auth_user(self, chat_id: int, user_id: int) -> None:
+        self.cur.execute(
+            "INSERT OR IGNORE INTO known_groups (chat_id) VALUES (?)",
+            (chat_id,),
+        )
+        self.cur.execute(
+            "INSERT OR IGNORE INTO auth_users (chat_id, user_id) VALUES (?, ?)",
+            (chat_id, user_id),
+        )
+        self.conn.commit()
+        self.sync_json()
+
+    def remove_auth_user(self, chat_id: int, user_id: int) -> bool:
+        self.cur.execute(
+            "DELETE FROM auth_users WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        removed = self.cur.rowcount > 0
+        self.conn.commit()
+        self.sync_json()
+        return removed
+
+    def is_authorized(self, chat_id: int, user_id: int) -> bool:
+        row = self.cur.execute(
+            "SELECT 1 FROM auth_users WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ).fetchone()
+        return row is not None
+
+    def get_snapshot(self) -> dict:
+        group_rows = self.cur.execute(
+            "SELECT chat_id FROM known_groups ORDER BY chat_id ASC"
+        ).fetchall()
+        auth_rows = self.cur.execute(
+            "SELECT chat_id, user_id FROM auth_users ORDER BY chat_id ASC, user_id ASC"
+        ).fetchall()
+
+        groups_list: list[int] = [int(r[0]) for r in group_rows]
+        auth_map: dict[str, list[int]] = {}
+
+        for g_id in groups_list:
+            auth_map[str(g_id)] = []
+
+        for chat_id, user_id in auth_rows:
+            key = str(int(chat_id))
+            auth_map.setdefault(key, []).append(int(user_id))
+            if int(chat_id) not in groups_list:
+                groups_list.append(int(chat_id))
+
+        groups_list.sort()
+        return {
+            "groups": groups_list,
+            "auth_users": auth_map,
+        }
+
+    def sync_json(self) -> None:
+        payload = self.get_snapshot()
+        tmp_path = self.json_path.with_suffix(".json.tmp")
+        try:
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.json_path)
+        except Exception:
+            log.exception("JSON backup sync karte waqt error aaya: %s", self.json_path)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _restore_from_json_if_empty(self) -> None:
+        if not self.json_path.exists():
+            return
+        db_group_count = self.cur.execute("SELECT COUNT(*) FROM known_groups").fetchone()[0]
+        db_auth_count = self.cur.execute("SELECT COUNT(*) FROM auth_users").fetchone()[0]
+        if db_group_count > 0 or db_auth_count > 0:
+            return
+
+        try:
+            data = json.loads(self.json_path.read_text(encoding="utf-8"))
+        except Exception:
+            log.warning("Existing JSON backup parse nahi ho saka: %s", self.json_path)
+            return
+
+        groups = data.get("groups") if isinstance(data, dict) else []
+        auth_users = data.get("auth_users") if isinstance(data, dict) else {}
+
+        if isinstance(groups, list):
+            for gid in groups:
+                if isinstance(gid, int):
+                    self.cur.execute(
+                        "INSERT OR IGNORE INTO known_groups (chat_id) VALUES (?)",
+                        (gid,),
+                    )
+
+        if isinstance(auth_users, dict):
+            for chat_key, uid_list in auth_users.items():
+                try:
+                    cid = int(chat_key)
+                except ValueError:
+                    continue
+                self.cur.execute(
+                    "INSERT OR IGNORE INTO known_groups (chat_id) VALUES (?)",
+                    (cid,),
+                )
+                if isinstance(uid_list, list):
+                    for uid in uid_list:
+                        if isinstance(uid, int):
+                            self.cur.execute(
+                                "INSERT OR IGNORE INTO auth_users (chat_id, user_id) VALUES (?, ?)",
+                                (cid, uid),
+                            )
+
+        self.conn.commit()
+        log.info("Groups aur Auth IDs JSON backup se restore kiye gaye.")
+
+    def close(self) -> None:
+        try:
+            self.sync_json()
+        finally:
+            try:
+                self.conn.close()
+            except Exception:
+                log.exception("Database close karte waqt error aaya")
+
+
+auth_store = AuthStore(DB_PATH, JSON_PATH)
+
+
+# ==================== DATA MODELS & STATE ====================
+@dataclass
+class Track:
+    title: str
+    stream_url: str
+    is_video: bool
+    requested_by: int
+    thumbnail: Optional[str] = None
+    duration_sec: Optional[int] = None
+
+    @property
+    def media_type(self) -> str:
+        return "Video" if self.is_video else "Audio"
+
+
+queues: dict[int, deque[Track]] = defaultdict(deque)
+now_playing: dict[int, Optional[Track]] = defaultdict(lambda: None)
+is_paused: dict[int, bool] = defaultdict(lambda: False)
+chat_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+now_playing_msg_id: dict[int, Optional[int]] = defaultdict(lambda: None)
+
+bot: Optional[Client] = None
+assistant: Optional[Client] = None
+calls: Optional[PyTgCalls] = None
+
+
+# ==================== YT-DLP & THUMBNAIL HELPERS ====================
+def build_ytdl_opts(is_video: bool) -> dict:
+    fmt = (
+        "best[ext=mp4][height<=720]/bestvideo[height<=720]+bestaudio/best"
+        if is_video
+        else "bestaudio[ext=m4a]/bestaudio/best"
+    )
+    opts: dict = {
+        "format": fmt,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "default_search": "ytsearch",
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        },
+    }
+    cookiefile = resolve_cookies_file()
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    return opts
+
+
+def pick_thumbnail(info: dict) -> Optional[str]:
+    thumb = info.get("thumbnail")
+    if isinstance(thumb, str) and thumb.startswith(("http://", "https://")):
+        return thumb
+
+    thumbs = info.get("thumbnails")
+    if isinstance(thumbs, list) and thumbs:
+        for item in reversed(thumbs):
+            url = item.get("url") if isinstance(item, dict) else None
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                return url
+
+    video_id = info.get("id")
+    if isinstance(video_id, str) and video_id.strip():
+        return f"https://i.ytimg.com/vi/{video_id.strip()}/hqdefault.jpg"
+
+    return None
+
+
+def _download_thumbnail_sync(url: str, dest_path: Path) -> Optional[Path]:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = resp.read()
+        if not data:
+            return None
+        dest_path.write_bytes(data)
+        return dest_path
+    except Exception:
+        return None
+
+
+async def extract_track(query: str, is_video: bool, requested_by: int) -> Track:
+    loop = asyncio.get_running_loop()
+    opts = build_ytdl_opts(is_video=is_video)
+
+    def _extract() -> Track:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query, download=False)
+            if not info:
+                raise RuntimeError("Search result khali aaya.")
+            if "entries" in info and info["entries"]:
+                entries = [e for e in info["entries"] if e]
+                if not entries:
+                    raise RuntimeError("Koi matching video/song nahi mila.")
+                info = entries[0]
+
+            url = info.get("url")
+            if not url and info.get("formats"):
+                for fmt in reversed(info["formats"]):
+                    if fmt.get("url"):
+                        url = fmt["url"]
+                        break
+
+            if not url:
+                raise RuntimeError("Playable stream URL extract nahi ho saka.")
+
+            return Track(
+                title=str(info.get("title") or "Untitled Track"),
+                stream_url=str(url),
+                is_video=is_video,
+                requested_by=requested_by,
+                thumbnail=pick_thumbnail(info),
+                duration_sec=info.get("duration"),
+            )
+
+    return await loop.run_in_executor(None, _extract)
+
+
+def build_stream(track: Track) -> MediaStream:
+    if track.is_video:
+        return MediaStream(
+            track.stream_url,
+            audio_parameters=AudioQuality.HIGH,
+            video_parameters=VideoQuality.HD_720p,
+        )
+    return MediaStream(
+        track.stream_url,
+        audio_parameters=AudioQuality.HIGH,
+    )
+
+
+def build_now_playing_keyboard(paused: bool = False) -> InlineKeyboardMarkup:
+    pause_btn = (
+        InlineKeyboardButton("▶️ Resume", callback_data="ctrl:resume")
+        if paused
+        else InlineKeyboardButton("⏸️ Pause", callback_data="ctrl:pause")
+    )
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⏭️ Skip", callback_data="ctrl:skip"),
+                pause_btn,
+                InlineKeyboardButton("⏹️ Stop", callback_data="ctrl:stop"),
+            ],
+            [
+                InlineKeyboardButton("🗑️ Delete Thumbnail", callback_data="ctrl:del_thumb"),
+            ],
+        ]
+    )
+
+
+# ==================== PERMISSIONS & MESSAGE HELPERS ====================
+def is_group_chat(message: Optional[Message]) -> bool:
+    return bool(
+        message
+        and message.chat
+        and message.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+    )
+
+
+async def delete_command_message(message: Message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def is_chat_admin(client: Client, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await client.get_chat_member(chat_id, user_id)
+        return member.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
+    except Exception:
+        log.exception("Admin status check failed in chat=%s user=%s", chat_id, user_id)
+        return False
+
+
+async def can_control_playback(client: Client, chat_id: int, user_id: int) -> bool:
+    if auth_store.is_authorized(chat_id, user_id):
+        return True
+    return await is_chat_admin(client, chat_id, user_id)
+
+
+def extract_query(message: Message) -> str:
+    parts = message.text.split(maxsplit=1) if message.text else []
+    if len(parts) > 1 and parts[1].strip():
+        return parts[1].strip()
+    if message.reply_to_message:
+        replied = (
+            message.reply_to_message.text
+            or message.reply_to_message.caption
+            or ""
+        ).strip()
+        if replied:
+            return replied
+    return ""
+
+
+def parse_target_user_id(message: Message) -> Optional[int]:
+    if message.reply_to_message and message.reply_to_message.from_user:
+        return message.reply_to_message.from_user.id
+    if message.text:
+        match = re.search(r"\b(\d{5,})\b", message.text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+async def safe_leave_call(chat_id: int) -> None:
+    if calls is None:
+        return
+    try:
+        await calls.leave_call(chat_id)
+    except Exception:
+        pass
+
+
+async def send_now_playing_card(chat_id: int, track: Track) -> None:
+    caption = f"▶️ **Now Playing ({track.media_type}):** {track.title}\n\n{BRAND_TAG}"
+    keyboard = build_now_playing_keyboard(paused=is_paused[chat_id])
+    if bot is None:
+        return
+
+    sent: Optional[Message] = None
+    tmp_thumb: Optional[Path] = None
+
+    if track.thumbnail:
+        loop = asyncio.get_running_loop()
+        candidate = BASE_DIR / f"thumb_{abs(chat_id)}.jpg"
+        tmp_thumb = await loop.run_in_executor(
+            None, _download_thumbnail_sync, track.thumbnail, candidate
+        )
+
+    if tmp_thumb and tmp_thumb.exists():
+        try:
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=str(tmp_thumb),
+                caption=caption,
+                reply_markup=keyboard,
+            )
+        except Exception as exc:
+            log.warning("Thumbnail photo send failed for %s: %s", track.title, exc)
+        finally:
+            try:
+                tmp_thumb.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    if sent is None:
+        sent = await bot.send_message(
+            chat_id=chat_id,
+            text=caption,
+            reply_markup=keyboard,
+        )
+
+    if sent:
+        now_playing_msg_id[chat_id] = sent.id
+
+
+# ==================== PLAYBACK & QUEUE ENGINE ====================
+async def play_next_in_chat(chat_id: int) -> None:
+    if calls is None:
+        return
+
+    async with chat_locks[chat_id]:
+        q = queues[chat_id]
+        if not q:
+            now_playing[chat_id] = None
+            is_paused[chat_id] = False
+            now_playing_msg_id[chat_id] = None
+            await safe_leave_call(chat_id)
+            return
+
+        track = q.popleft()
+        now_playing[chat_id] = track
+        is_paused[chat_id] = False
+        stream = build_stream(track)
+
+        try:
+            await calls.play(chat_id, stream)
+            await send_now_playing_card(chat_id, track)
+        except Exception as exc:
+            log.exception("Playback failed in chat=%s track=%s", chat_id, track.title)
+            now_playing[chat_id] = None
+            if bot is not None:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"❌ **{track.title}** play nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
+                )
+            if q:
+                await play_next_in_chat(chat_id)
+            else:
+                await safe_leave_call(chat_id)
+
+
+async def perform_pause(chat_id: int) -> tuple[bool, str]:
+    if calls is None:
+        return False, "Voice call service ready nahi hai."
+    if now_playing[chat_id] is None:
+        return False, "Abhi kuch play nahi ho raha."
+    if is_paused[chat_id]:
+        return False, "Stream pehle se pause hai."
+    await calls.pause_stream(chat_id)
+    is_paused[chat_id] = True
+    return True, "⏸️ Playback pause kar diya gaya."
+
+
+async def perform_resume(chat_id: int) -> tuple[bool, str]:
+    if calls is None:
+        return False, "Voice call service ready nahi hai."
+    if now_playing[chat_id] is None:
+        return False, "Resume karne ke liye koi active track nahi hai."
+    if not is_paused[chat_id]:
+        return False, "Stream pehle se chal raha hai."
+    await calls.resume_stream(chat_id)
+    is_paused[chat_id] = False
+    return True, "▶️ Playback resume kar diya gaya."
+
+
+async def perform_stop(chat_id: int) -> str:
+    async with chat_locks[chat_id]:
+        queues[chat_id].clear()
+        now_playing[chat_id] = None
+        is_paused[chat_id] = False
+        now_playing_msg_id[chat_id] = None
+        await safe_leave_call(chat_id)
+    return "⏹️ Playback stop, queue clear, aur voice chat leave kar di gayi."
+
+
+async def handle_play_request(client: Client, message: Message, is_video: bool) -> None:
+    if not is_group_chat(message):
+        await message.reply_text(f"Ye command sirf group mein kaam karegi.\n\n{BRAND_TAG}")
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    query = extract_query(message)
+    cmd_name = "/vplay" if is_video else "/play"
+
+    auth_store.register_group(chat_id)
+    await delete_command_message(message)
+
+    if not query:
+        await client.send_message(
+            chat_id=chat_id,
+            text=f"Usage: `{cmd_name} <song name or YouTube link>`\n\n{BRAND_TAG}",
+        )
+        return
+
+    status = await client.send_message(chat_id=chat_id, text="🔎 Search kar raha hoon...")
+
+    try:
+        track = await extract_track(query=query, is_video=is_video, requested_by=user_id)
+    except Exception as exc:
+        log.exception("Search/extract error in chat=%s query=%s", chat_id, query)
+        await status.edit_text(f"❌ Track nahi mila: `{exc}`\n\n{BRAND_TAG}")
+        return
+
+    async with chat_locks[chat_id]:
+        is_idle = now_playing[chat_id] is None and len(queues[chat_id]) == 0
+        queues[chat_id].append(track)
+        position = len(queues[chat_id])
+
+    if is_idle:
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        await play_next_in_chat(chat_id)
+    else:
+        await status.edit_text(
+            f"➕ **Queue #{position} mein add hua ({track.media_type}):** {track.title}\n\n{BRAND_TAG}"
+        )
+
+
+async def handle_skip_request(client: Client, message: Message, cmd_label: str) -> None:
+    if not is_group_chat(message):
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    auth_store.register_group(chat_id)
+    await delete_command_message(message)
+
+    if not user_id or not await can_control_playback(client, chat_id, user_id):
+        await client.send_message(
+            chat_id=chat_id,
+            text=f"⛔ Sirf Group Admins ya Authorized users hi `{cmd_label}` kar sakte hain.\n\n{BRAND_TAG}",
+        )
+        return
+
+    if now_playing[chat_id] is None and not queues[chat_id]:
+        await client.send_message(
+            chat_id=chat_id,
+            text=f"Queue khali hai, kuch play nahi ho raha.\n\n{BRAND_TAG}",
+        )
+        return
+
+    await client.send_message(
+        chat_id=chat_id,
+        text=f"⏭️ Moving to next track...\n\n{BRAND_TAG}",
+    )
+    await play_next_in_chat(chat_id)
+
+
+def register_handlers() -> None:
+    assert bot is not None
+    assert calls is not None
+
+    @bot.on_message(filters.command("play"))
+    async def cmd_play(client: Client, message: Message) -> None:
+        await handle_play_request(client, message, is_video=False)
+
+    @bot.on_message(filters.command("vplay"))
+    async def cmd_vplay(client: Client, message: Message) -> None:
+        await handle_play_request(client, message, is_video=True)
+
+    @bot.on_message(filters.command("skip"))
+    async def cmd_skip(client: Client, message: Message) -> None:
+        await handle_skip_request(client, message, "/skip")
+
+    @bot.on_message(filters.command("next"))
+    async def cmd_next(client: Client, message: Message) -> None:
+        await handle_skip_request(client, message, "/next")
+
+    @bot.on_message(filters.command("pause"))
+    async def cmd_pause(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else 0
+        auth_store.register_group(chat_id)
+        await delete_command_message(message)
+
+        if not user_id or not await can_control_playback(client, chat_id, user_id):
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"⛔ Sirf Group Admins ya Authorized users hi `/pause` kar sakte hain.\n\n{BRAND_TAG}",
+            )
+            return
+
+        try:
+            _, status_text = await perform_pause(chat_id)
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"{status_text}\n\n{BRAND_TAG}",
+            )
+        except Exception as exc:
+            log.exception("Pause failed in chat=%s", chat_id)
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"❌ Pause nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
+            )
+
+    @bot.on_message(filters.command("resume"))
+    async def cmd_resume(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else 0
+        auth_store.register_group(chat_id)
+        await delete_command_message(message)
+
+        if not user_id or not await can_control_playback(client, chat_id, user_id):
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"⛔ Sirf Group Admins ya Authorized users hi `/resume` kar sakte hain.\n\n{BRAND_TAG}",
+            )
+            return
+
+        try:
+            _, status_text = await perform_resume(chat_id)
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"{status_text}\n\n{BRAND_TAG}",
+            )
+        except Exception as exc:
+            log.exception("Resume failed in chat=%s", chat_id)
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"❌ Resume nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
+            )
+
+    @bot.on_message(filters.command("stop"))
+    async def cmd_stop(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else 0
+        auth_store.register_group(chat_id)
+        await delete_command_message(message)
+
+        if not user_id or not await can_control_playback(client, chat_id, user_id):
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"⛔ Sirf Group Admins ya Authorized users hi `/stop` kar sakte hain.\n\n{BRAND_TAG}",
+            )
+            return
+
+        status_text = await perform_stop(chat_id)
+        await client.send_message(
+            chat_id=chat_id,
+            text=f"{status_text}\n\n{BRAND_TAG}",
+        )
+
+    @bot.on_message(filters.command("auth"))
+    async def cmd_auth(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else 0
+        target_user_id = parse_target_user_id(message)
+        auth_store.register_group(chat_id)
+        await delete_command_message(message)
+
+        if not user_id or not await is_chat_admin(client, chat_id, user_id):
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"⛔ Sirf Group Admins hi kisi user ko `/auth` kar sakte hain.\n\n{BRAND_TAG}",
+            )
+            return
+
+        if not target_user_id:
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"Usage: Kisi user ke message ko reply karke `/auth` likhein ya `/auth <user_id>` bhejein.\n\n{BRAND_TAG}",
+            )
+            return
+
+        auth_store.add_auth_user(chat_id, target_user_id)
+        await client.send_message(
+            chat_id=chat_id,
+            text=f"✅ User `{target_user_id}` ko is group ke liye **Authorized** kar diya gaya.\n\n{BRAND_TAG}",
+        )
+
+    @bot.on_message(filters.command("unauth"))
+    async def cmd_unauth(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else 0
+        target_user_id = parse_target_user_id(message)
+        auth_store.register_group(chat_id)
+        await delete_command_message(message)
+
+        if not user_id or not await is_chat_admin(client, chat_id, user_id):
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"⛔ Sirf Group Admins hi kisi user ko `/unauth` kar sakte hain.\n\n{BRAND_TAG}",
+            )
+            return
+
+        if not target_user_id:
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"Usage: Kisi user ke message ko reply karke `/unauth` likhein ya `/unauth <user_id>` bhejein.\n\n{BRAND_TAG}",
+            )
+            return
+
+        removed = auth_store.remove_auth_user(chat_id, target_user_id)
+        status_text = (
+            f"🗑️ User `{target_user_id}` ko Authorized list se hata diya gaya."
+            if removed
+            else f"ℹ️ User `{target_user_id}` pehle se Authorized list mein nahi tha."
+        )
+        await client.send_message(
+            chat_id=chat_id,
+            text=f"{status_text}\n\n{BRAND_TAG}",
+        )
+
+    @bot.on_callback_query(filters.regex(r"^ctrl:"))
+    async def on_control_callback(client: Client, query: CallbackQuery) -> None:
+        msg = query.message
+        if not is_group_chat(msg) or not query.from_user:
+            await query.answer("Ye button sirf group mein kaam karta hai.", show_alert=True)
+            return
+
+        assert msg is not None
+        chat_id = msg.chat.id
+        user_id = query.from_user.id
+        auth_store.register_group(chat_id)
+
+        if not await can_control_playback(client, chat_id, user_id):
+            await query.answer(
+                "Sirf Group Admins aur Authorized users hi in buttons ka use kar sakte hain!",
+                show_alert=True,
+            )
+            return
+
+        action = (query.data or "").split(":", maxsplit=1)[-1]
+
+        if action == "del_thumb":
+            try:
+                await msg.delete()
+                if now_playing_msg_id[chat_id] == msg.id:
+                    now_playing_msg_id[chat_id] = None
+                await query.answer("Thumbnail delete kar diya gaya.")
+            except Exception:
+                await query.answer("Thumbnail delete nahi ho saka.", show_alert=True)
+            return
+
+        if action == "skip":
+            if now_playing[chat_id] is None and not queues[chat_id]:
+                await query.answer("Queue khali hai.", show_alert=True)
+                return
+            await query.answer("Skipping...")
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"⏭️ Moving to next track...\n\n{BRAND_TAG}",
+            )
+            await play_next_in_chat(chat_id)
+            return
+
+        if action == "pause":
+            try:
+                changed, status_text = await perform_pause(chat_id)
+                if changed:
+                    try:
+                        await msg.edit_reply_markup(
+                            reply_markup=build_now_playing_keyboard(paused=True)
+                        )
+                    except Exception:
+                        pass
+                await query.answer(status_text, show_alert=not changed)
+            except Exception as exc:
+                await query.answer(f"Error: {exc}", show_alert=True)
+            return
+
+        if action == "resume":
+            try:
+                changed, status_text = await perform_resume(chat_id)
+                if changed:
+                    try:
+                        await msg.edit_reply_markup(
+                            reply_markup=build_now_playing_keyboard(paused=False)
+                        )
+                    except Exception:
+                        pass
+                await query.answer(status_text, show_alert=not changed)
+            except Exception as exc:
+                await query.answer(f"Error: {exc}", show_alert=True)
+            return
+
+        if action == "stop":
+            status_text = await perform_stop(chat_id)
+            await query.answer("Stopped.")
+            await client.send_message(
+                chat_id=chat_id,
+                text=f"{status_text}\n\n{BRAND_TAG}",
+            )
+            return
+
+    @calls.on_update()
+    async def on_call_update(_: PyTgCalls, update: Update) -> None:
+        if isinstance(update, StreamEnded):
+            chat_id = update.chat_id
+            log.info("Stream ended in chat=%s, moving to next track", chat_id)
+            await play_next_in_chat(chat_id)
+
+
+# ==================== LIFECYCLE & RUNNER ====================
+async def run_services() -> None:
+    global bot, assistant, calls
+
+    bot = Client(
+        name="epic_music_bot_client",
+        api_id=get_api_id(),
+        api_hash=get_api_hash(),
+        bot_token=get_bot_token(),
+        in_memory=True,
+    )
+    assistant = Client(
+        name="epic_music_assistant_client",
+        api_id=get_api_id(),
+        api_hash=get_api_hash(),
+        session_string=get_string_session(),
+        in_memory=True,
+    )
+    calls = PyTgCalls(assistant)
+
+    register_handlers()
+
+    try:
+        await bot.start()
+        await assistant.start()
+        await calls.start()
+        me = await bot.get_me()
+        log.info("Epic Music Bot online as @%s", me.username or me.first_name)
+        await idle()
+    finally:
+        for chat_id in list(now_playing.keys()):
+            if now_playing[chat_id] is not None:
+                await safe_leave_call(chat_id)
+                now_playing[chat_id] = None
+                is_paused[chat_id] = False
+                now_playing_msg_id[chat_id] = None
+        for client_obj in (assistant, bot):
+            if client_obj is not None:
+                try:
+                    await client_obj.stop()
+                except Exception:
+                    log.exception("Client stop karte waqt error aaya")
+        auth_store.close()
+
+
+def main() -> None:
+    validate_config()
+    try:
+        asyncio.run(run_services())
+    except KeyboardInterrupt:
+        log.info("Shutdown signal mila (Ctrl+C). Bot band ho raha hai...")
+
+
+if __name__ == "__main__":
+    main()
