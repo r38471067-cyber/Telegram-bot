@@ -474,10 +474,16 @@ async def is_chat_admin(client: Client, chat_id: int, user_id: int) -> bool:
         return False
 
 
-async def can_control_playback(client: Client, chat_id: int, user_id: int) -> bool:
-    if auth_store.is_authorized(chat_id, user_id):
+AUTH_ACTIONS = {"skip", "stop"}
+
+
+async def can_control_playback(
+    client: Client, chat_id: int, user_id: int, action: str = ""
+) -> bool:
+    """Admins: everything. /auth users: skip and stop only. Others: nothing."""
+    if await is_chat_admin(client, chat_id, user_id):
         return True
-    return await is_chat_admin(client, chat_id, user_id)
+    return action in AUTH_ACTIONS and auth_store.is_authorized(chat_id, user_id)
 
 
 def extract_query(message: Message) -> str:
@@ -729,7 +735,7 @@ async def handle_skip_request(client: Client, message: Message, cmd_label: str) 
     auth_store.register_group(chat_id)
     await delete_command_message(message)
 
-    if not user_id or not await can_control_playback(client, chat_id, user_id):
+    if not user_id or not await can_control_playback(client, chat_id, user_id, "skip"):
         await client.send_message(
             chat_id=chat_id,
             text=f"⛔ Sirf Group Admins ya Authorized users hi `{cmd_label}` kar sakte hain.\n\n{BRAND_TAG}",
@@ -798,10 +804,10 @@ def register_handlers() -> None:
         auth_store.register_group(chat_id)
         await delete_command_message(message)
 
-        if not user_id or not await can_control_playback(client, chat_id, user_id):
+        if not user_id or not await can_control_playback(client, chat_id, user_id, "pause"):
             await client.send_message(
                 chat_id=chat_id,
-                text=f"⛔ Sirf Group Admins ya Authorized users hi `/pause` kar sakte hain.\n\n{BRAND_TAG}",
+                text=f"⛔ Sirf Group Admins hi `/pause` kar sakte hain.\n\n{BRAND_TAG}",
             )
             return
 
@@ -827,10 +833,10 @@ def register_handlers() -> None:
         auth_store.register_group(chat_id)
         await delete_command_message(message)
 
-        if not user_id or not await can_control_playback(client, chat_id, user_id):
+        if not user_id or not await can_control_playback(client, chat_id, user_id, "resume"):
             await client.send_message(
                 chat_id=chat_id,
-                text=f"⛔ Sirf Group Admins ya Authorized users hi `/resume` kar sakte hain.\n\n{BRAND_TAG}",
+                text=f"⛔ Sirf Group Admins hi `/resume` kar sakte hain.\n\n{BRAND_TAG}",
             )
             return
 
@@ -856,7 +862,7 @@ def register_handlers() -> None:
         auth_store.register_group(chat_id)
         await delete_command_message(message)
 
-        if not user_id or not await can_control_playback(client, chat_id, user_id):
+        if not user_id or not await can_control_playback(client, chat_id, user_id, "stop"):
             await client.send_message(
                 chat_id=chat_id,
                 text=f"⛔ Sirf Group Admins ya Authorized users hi `/stop` kar sakte hain.\n\n{BRAND_TAG}",
@@ -1042,14 +1048,14 @@ def register_handlers() -> None:
         user_id = query.from_user.id
         auth_store.register_group(chat_id)
 
-        if not await can_control_playback(client, chat_id, user_id):
+        action = (query.data or "").split(":", maxsplit=1)[-1]
+
+        if not await can_control_playback(client, chat_id, user_id, action):
             await query.answer(
-                "Sirf Group Admins aur Authorized users hi in buttons ka use kar sakte hain!",
+                "Authorized users sirf Skip aur Stop use kar sakte hain. Baaki buttons sirf Group Admins ke liye hain!",
                 show_alert=True,
             )
             return
-
-        action = (query.data or "").split(":", maxsplit=1)[-1]
 
         if action == "del_thumb":
             try:
