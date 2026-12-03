@@ -494,35 +494,73 @@ async def extract_track(query: str, is_video: bool, requested_by: int) -> Track:
     loop = asyncio.get_running_loop()
     opts = build_ytdl_opts(is_video=is_video)
 
-    def _extract() -> Track:
+    def _to_track(info: dict, as_video: bool) -> Track:
+        if "entries" in info and info["entries"]:
+            entries = [e for e in info["entries"] if e]
+            if not entries:
+                raise RuntimeError("Koi matching video/song nahi mila.")
+            info = entries[0]
+
+        url = info.get("url")
+        if not url and info.get("formats"):
+            for fmt in reversed(info["formats"]):
+                if fmt.get("url"):
+                    url = fmt["url"]
+                    break
+
+        if not url:
+            raise RuntimeError("Playable stream URL extract nahi ho saka.")
+
+        return Track(
+            title=str(info.get("title") or "Untitled Track"),
+            stream_url=str(url),
+            is_video=as_video,
+            requested_by=requested_by,
+            thumbnail=pick_thumbnail(info),
+            duration_sec=info.get("duration"),
+        )
+
+    def _youtube() -> Track:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(query, download=False)
             if not info:
                 raise RuntimeError("Search result khali aaya.")
-            if "entries" in info and info["entries"]:
-                entries = [e for e in info["entries"] if e]
-                if not entries:
-                    raise RuntimeError("Koi matching video/song nahi mila.")
-                info = entries[0]
+            return _to_track(info, is_video)
 
-            url = info.get("url")
-            if not url and info.get("formats"):
-                for fmt in reversed(info["formats"]):
-                    if fmt.get("url"):
-                        url = fmt["url"]
-                        break
+    def _fallback_query() -> str:
+        # YouTube URL ho to oEmbed (bina login ke) se title nikaal kar search karo
+        if query.startswith(("http://", "https://")):
+            import json
+            import urllib.parse
+            import urllib.request
 
-            if not url:
-                raise RuntimeError("Playable stream URL extract nahi ho saka.")
+            api = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(query, safe="")
+            with urllib.request.urlopen(api, timeout=10) as r:
+                return str(json.load(r).get("title") or "")
+        return query
 
-            return Track(
-                title=str(info.get("title") or "Untitled Track"),
-                stream_url=str(url),
-                is_video=is_video,
-                requested_by=requested_by,
-                thumbnail=pick_thumbnail(info),
-                duration_sec=info.get("duration"),
-            )
+    def _soundcloud() -> Track:
+        q = _fallback_query()
+        if not q:
+            raise RuntimeError("Fallback search ke liye title nahi mila.")
+        fb = {k: v for k, v in opts.items() if k not in ("cookiefile", "format", "default_search")}
+        fb["format"] = "bestaudio/best"
+        with yt_dlp.YoutubeDL(fb) as ydl:
+            info = ydl.extract_info(f"scsearch1:{q}", download=False)
+            if not info:
+                raise RuntimeError("Fallback search khali aaya.")
+            return _to_track(info, False)  # SoundCloud sirf audio deta hai
+
+    def _extract() -> Track:
+        try:
+            return _youtube()
+        except Exception as yt_err:
+            log.warning("YouTube extract fail (%s); SoundCloud fallback try kar raha hoon", str(yt_err)[:200])
+            try:
+                return _soundcloud()
+            except Exception:
+                log.exception("fallback bhi fail")
+                raise yt_err
 
     return await loop.run_in_executor(None, _extract)
 
