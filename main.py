@@ -932,9 +932,75 @@ def cmd(name: str):
     return filters.command(name) & once
 
 
+def get_owner_id() -> int:
+    try:
+        return int(os.getenv("OWNER_ID") or getattr(config, "OWNER_ID", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+COOKIES_SAVE_PATH = DATA_DIR / "cookies.txt"
+_awaiting_cookies: set[int] = set()
+
+
+def _looks_like_cookies(text: str) -> bool:
+    lines = [l for l in text.splitlines() if l.strip() and not l.startswith("#")]
+    good = sum(1 for l in lines if l.count("\t") >= 6)
+    return good >= 3 and "youtube.com" in text
+
+
+def save_cookies_text(text: str) -> None:
+    tmp = COOKIES_SAVE_PATH.with_suffix(".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(COOKIES_SAVE_PATH)
+
+
 def register_handlers() -> None:
     assert bot is not None
     assert calls is not None
+
+    @bot.on_message(filters.private & filters.command("add") & once)
+    async def cmd_add(client: Client, message: Message) -> None:
+        owner = get_owner_id()
+        if not owner:
+            await message.reply_text("OWNER_ID set nahi hai. Railway variables mein OWNER_ID (aapki Telegram user id) daalo.")
+            return
+        if not message.from_user or message.from_user.id != owner:
+            return
+        _awaiting_cookies.add(owner)
+        await message.reply_text(
+            "YouTube cookies.txt (Netscape format) ki file yahan bhejo, ya uska text paste karo.\n"
+            "Export ke liye incognito window mein login karke youtube.com/robots.txt kholo, "
+            "extension se cookies export karo aur window band kar do.\n"
+            "Bhejne ke baad apna message delete kar dena."
+        )
+
+    @bot.on_message(filters.private & (filters.document | filters.text) & ~filters.command(["add"]) & once)
+    async def on_cookie_payload(client: Client, message: Message) -> None:
+        owner = get_owner_id()
+        if not owner or not message.from_user or message.from_user.id != owner:
+            return
+        if owner not in _awaiting_cookies:
+            return
+        try:
+            if message.document:
+                if (message.document.file_size or 0) > 1_000_000:
+                    await message.reply_text("File bahut badi hai.")
+                    return
+                path = await message.download(in_memory=True)
+                text = bytes(path.getbuffer()).decode("utf-8", errors="ignore")
+            else:
+                text = message.text or ""
+            if not _looks_like_cookies(text):
+                await message.reply_text("Yeh valid cookies.txt nahi lag raha (Netscape format, youtube.com). Dobara bhejo.")
+                return
+            save_cookies_text(text)
+            _awaiting_cookies.discard(owner)
+            await message.reply_text("Cookies save ho gayi. Ab /play try karo.")
+        except Exception:
+            log.exception("cookies save failed")
+            await message.reply_text("Cookies save nahi hui, logs dekho.")
 
     @bot.on_message(cmd("play"))
     async def cmd_play(client: Client, message: Message) -> None:
