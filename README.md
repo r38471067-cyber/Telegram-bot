@@ -117,3 +117,7 @@ Whenever groups are registered or users are authorized/unauthorized, `auth_backu
 If you want to keep a snapshot in Git, you can manually commit `auth_backup.json` whenever needed while keeping runtime secrets out of the repository.
 
 @epic_india
+## Moderation & Tag-All (admins only)
+- `/ban`, `/unban`, `/kick`, `/mute`, `/unmute` — target by reply, mention, `user_id` or `@username`.
+- `/all <text>` — tags all members in batches, replying to the original message; reply to any text/media/file with `/all` to tag under it.
+- Now Playing card shows **Requested by:** with a clickable mention.

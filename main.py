@@ -293,6 +293,7 @@ class Track:
     stream_url: str
     is_video: bool
     requested_by: int
+    requested_name: str = ""
     thumbnail: Optional[str] = None
     duration_sec: Optional[int] = None
 
@@ -513,8 +514,36 @@ async def safe_leave_call(chat_id: int) -> None:
         pass
 
 
+def mention(user_id: int, name: str = "") -> str:
+    name = (name or "User").replace("[", "").replace("]", "")[:40]
+    return f"[{name}](tg://user?id={user_id})"
+
+
+async def resolve_target(client: Client, message: Message):
+    """Target from reply, text-mention, user id, or @username."""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        return message.reply_to_message.from_user
+    for ent in message.entities or []:
+        if ent.user:
+            return ent.user
+    parts = (message.text or "").split()[1:]
+    for p in parts:
+        p = p.strip()
+        if p.lstrip("-").isdigit() or p.startswith("@"):
+            try:
+                return await client.get_users(int(p) if p.lstrip("-").isdigit() else p)
+            except Exception:
+                return None
+    return None
+
+
 async def send_now_playing_card(chat_id: int, track: Track) -> None:
-    caption = f"▶️ **Now Playing ({track.media_type}):** {track.title}\n\n{BRAND_TAG}"
+    caption = (
+        f"▶️ **ɴᴏᴡ ᴘʟᴀʏɪɴɢ** ({track.media_type})\n\n"
+        f"🎵 **Title:** {track.title}\n"
+        f"👤 **Requested by:** {mention(track.requested_by, track.requested_name)}\n\n"
+        f"{BRAND_TAG}"
+    )
     keyboard = build_now_playing_keyboard(paused=is_paused[chat_id])
     if bot is None:
         return
@@ -668,6 +697,7 @@ async def handle_play_request(client: Client, message: Message, is_video: bool) 
 
     try:
         track = await extract_track(query=query, is_video=is_video, requested_by=user_id)
+        track.requested_name = message.from_user.first_name if message.from_user else ""
     except Exception as exc:
         log.exception("Search/extract error in chat=%s query=%s", chat_id, query)
         await status.edit_text(f"❌ Track nahi mila: `{exc}`\n\n{BRAND_TAG}")
@@ -903,6 +933,102 @@ def register_handlers() -> None:
             chat_id=chat_id,
             text=f"{status_text}\n\n{BRAND_TAG}",
         )
+
+    # ---------- Moderation & tag-all ----------
+    from pyrogram.types import ChatPermissions
+
+    async def _mod(client: Client, message: Message, name: str) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        actor = message.from_user.id if message.from_user else 0
+        await delete_command_message(message)
+        if not actor or not await is_chat_admin(client, chat_id, actor):
+            await client.send_message(chat_id, f"⛔ Sirf Group Admins `/{name}` use kar sakte hain.\n\n{BRAND_TAG}")
+            return
+        user = await resolve_target(client, message)
+        if not user:
+            await client.send_message(
+                chat_id,
+                f"Usage: `/{name}` reply karke, ya mention / user_id / @username ke saath.\n\n{BRAND_TAG}",
+            )
+            return
+        if user.id == OWNER_ID or await is_chat_admin(client, chat_id, user.id):
+            await client.send_message(chat_id, f"⚠️ Admin par `/{name}` nahi chalega.\n\n{BRAND_TAG}")
+            return
+        who = mention(user.id, user.first_name)
+        try:
+            if name == "ban":
+                await client.ban_chat_member(chat_id, user.id)
+                text = f"🔨 {who} ko **ban** kar diya gaya."
+            elif name == "unban":
+                await client.unban_chat_member(chat_id, user.id)
+                text = f"✅ {who} ko **unban** kar diya gaya."
+            elif name == "kick":
+                await client.ban_chat_member(chat_id, user.id)
+                await client.unban_chat_member(chat_id, user.id)
+                text = f"👢 {who} ko group se **kick** kar diya gaya."
+            elif name == "mute":
+                await client.restrict_chat_member(chat_id, user.id, ChatPermissions())
+                text = f"🔇 {who} ko **mute** kar diya gaya."
+            else:
+                await client.restrict_chat_member(
+                    chat_id, user.id,
+                    ChatPermissions(
+                        can_send_messages=True, can_send_media_messages=True,
+                        can_send_other_messages=True, can_send_polls=True,
+                        can_add_web_page_previews=True, can_invite_users=True,
+                    ),
+                )
+                text = f"🔊 {who} ko **unmute** kar diya gaya."
+        except Exception as exc:
+            text = f"❌ `/{name}` fail hua: `{exc}`\n(Bot ke paas admin rights hone chahiye.)"
+        await client.send_message(chat_id, f"{text}\n\n{BRAND_TAG}")
+
+    for _name in ("ban", "unban", "kick", "mute", "unmute"):
+        def _make(n):
+            async def handler(client: Client, message: Message) -> None:
+                await _mod(client, message, n)
+            return handler
+        bot.on_message(cmd(_name))(_make(_name))
+
+    @bot.on_message(cmd("all"))
+    async def cmd_all(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            return
+        chat_id = message.chat.id
+        actor = message.from_user.id if message.from_user else 0
+        if not actor or not await is_chat_admin(client, chat_id, actor):
+            await message.reply_text(f"⛔ Sirf Group Admins `/all` use kar sakte hain.\n\n{BRAND_TAG}")
+            return
+        text = " ".join((message.text or "").split()[1:]).strip()
+        original = message.reply_to_message
+        target_id = original.id if original else message.id
+        if not text and not original:
+            await message.reply_text(f"Usage: `/all <text>` ya kisi text/media/file ko reply karke `/all`.\n\n{BRAND_TAG}")
+            return
+        header = f"📢 {text}\n\n" if text else "📢 "
+        batch: list = []
+
+        async def flush(first: bool) -> None:
+            body = (header if first else "📢 ") + " ".join(batch)
+            try:
+                await client.send_message(chat_id, body, reply_to_message_id=target_id)
+            except Exception:
+                log.exception("tag-all send failed in chat=%s", chat_id)
+            await asyncio.sleep(2)
+
+        first = True
+        async for m in client.get_chat_members(chat_id):
+            u = m.user
+            if not u or u.is_bot or u.is_deleted:
+                continue
+            batch.append(mention(u.id, u.first_name or "User"))
+            if len(batch) == 5:
+                await flush(first)
+                first, batch = False, []
+        if batch:
+            await flush(first)
 
     @bot.on_callback_query(filters.regex(r"^ctrl:"))
     async def on_control_callback(client: Client, query: CallbackQuery) -> None:
