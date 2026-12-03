@@ -11,7 +11,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     fonts-dejavu-core \
     gcc \
+    curl \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
+
+# Deno: yt-dlp needs a JS runtime to solve YouTube challenges
+RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

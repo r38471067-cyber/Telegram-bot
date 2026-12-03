@@ -320,9 +320,9 @@ last_play_at: dict[int, float] = defaultdict(float)
 # ==================== YT-DLP & THUMBNAIL HELPERS ====================
 def build_ytdl_opts(is_video: bool) -> dict:
     fmt = (
-        "best[ext=mp4][height<=720]/bestvideo[height<=720]+bestaudio/best"
+        "best[ext=mp4][height<=720]/bestvideo[height<=720]+bestaudio/best[height<=720]/best"
         if is_video
-        else "bestaudio[ext=m4a]/bestaudio/best"
+        else "bestaudio[ext=m4a]/bestaudio/best/worst"
     )
     opts: dict = {
         "format": fmt,
