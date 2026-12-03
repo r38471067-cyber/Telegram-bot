@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import urllib.request
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -310,6 +311,10 @@ bot: Optional[Client] = None
 assistant: Optional[Client] = None
 calls: Optional[PyTgCalls] = None
 
+PLAY_TIMEOUT = int(os.getenv("PLAY_TIMEOUT", "45"))
+PLAY_ATTEMPTS = 2
+last_play_at: dict[int, float] = defaultdict(float)
+
 
 # ==================== YT-DLP & THUMBNAIL HELPERS ====================
 def build_ytdl_opts(is_video: bool) -> dict:
@@ -552,39 +557,57 @@ async def send_now_playing_card(chat_id: int, track: Track) -> None:
 
 
 # ==================== PLAYBACK & QUEUE ENGINE ====================
+async def play_with_retry(chat_id: int, stream) -> None:
+    """Join/play with a hard timeout and one retry so a lost reply cannot hang the chat."""
+    assert calls is not None
+    last_exc: Optional[BaseException] = None
+    for attempt in range(PLAY_ATTEMPTS):
+        try:
+            await asyncio.wait_for(calls.play(chat_id, stream), timeout=PLAY_TIMEOUT)
+            return
+        except asyncio.TimeoutError as exc:
+            last_exc = exc
+            log.warning("calls.play timed out chat=%s attempt=%s", chat_id, attempt + 1)
+            await safe_leave_call(chat_id)
+            await asyncio.sleep(1)
+    raise TimeoutError("Voice chat join timed out, dobara try karein") from last_exc
+
+
 async def play_next_in_chat(chat_id: int) -> None:
     if calls is None:
         return
 
     async with chat_locks[chat_id]:
-        q = queues[chat_id]
-        if not q:
-            now_playing[chat_id] = None
-            is_paused[chat_id] = False
-            now_playing_msg_id[chat_id] = None
-            await safe_leave_call(chat_id)
-            return
-
-        track = q.popleft()
-        now_playing[chat_id] = track
-        is_paused[chat_id] = False
-        stream = build_stream(track)
-
-        try:
-            await calls.play(chat_id, stream)
-            await send_now_playing_card(chat_id, track)
-        except Exception as exc:
-            log.exception("Playback failed in chat=%s track=%s", chat_id, track.title)
-            now_playing[chat_id] = None
-            if bot is not None:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=f"❌ **{track.title}** play nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
-                )
-            if q:
-                await play_next_in_chat(chat_id)
-            else:
+        while True:
+            q = queues[chat_id]
+            if not q:
+                now_playing[chat_id] = None
+                is_paused[chat_id] = False
+                now_playing_msg_id[chat_id] = None
                 await safe_leave_call(chat_id)
+                return
+
+            track = q.popleft()
+            now_playing[chat_id] = track
+            is_paused[chat_id] = False
+            stream = build_stream(track)
+
+            try:
+                await play_with_retry(chat_id, stream)
+                last_play_at[chat_id] = time.monotonic()
+                await send_now_playing_card(chat_id, track)
+                return
+            except Exception as exc:
+                log.exception("Playback failed in chat=%s track=%s", chat_id, track.title)
+                now_playing[chat_id] = None
+                if bot is not None:
+                    try:
+                        await bot.send_message(
+                            chat_id=chat_id,
+                            text=f"❌ **{track.title}** play nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
+                        )
+                    except Exception:
+                        pass
 
 
 async def perform_pause(chat_id: int) -> tuple[bool, str]:
@@ -697,27 +720,46 @@ async def handle_skip_request(client: Client, message: Message, cmd_label: str) 
     await play_next_in_chat(chat_id)
 
 
+_seen_updates: "deque[tuple[int, int]]" = deque(maxlen=500)
+
+
+async def _first_delivery(_, __, message: Message) -> bool:
+    """Drop a command that was already handled (same chat + message id)."""
+    key = (message.chat.id if message.chat else 0, message.id)
+    if key in _seen_updates:
+        return False
+    _seen_updates.append(key)
+    return True
+
+
+once = filters.create(_first_delivery)
+
+
+def cmd(name: str):
+    return filters.command(name) & once
+
+
 def register_handlers() -> None:
     assert bot is not None
     assert calls is not None
 
-    @bot.on_message(filters.command("play"))
+    @bot.on_message(cmd("play"))
     async def cmd_play(client: Client, message: Message) -> None:
         await handle_play_request(client, message, is_video=False)
 
-    @bot.on_message(filters.command("vplay"))
+    @bot.on_message(cmd("vplay"))
     async def cmd_vplay(client: Client, message: Message) -> None:
         await handle_play_request(client, message, is_video=True)
 
-    @bot.on_message(filters.command("skip"))
+    @bot.on_message(cmd("skip"))
     async def cmd_skip(client: Client, message: Message) -> None:
         await handle_skip_request(client, message, "/skip")
 
-    @bot.on_message(filters.command("next"))
+    @bot.on_message(cmd("next"))
     async def cmd_next(client: Client, message: Message) -> None:
         await handle_skip_request(client, message, "/next")
 
-    @bot.on_message(filters.command("pause"))
+    @bot.on_message(cmd("pause"))
     async def cmd_pause(client: Client, message: Message) -> None:
         if not is_group_chat(message):
             return
@@ -746,7 +788,7 @@ def register_handlers() -> None:
                 text=f"❌ Pause nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
             )
 
-    @bot.on_message(filters.command("resume"))
+    @bot.on_message(cmd("resume"))
     async def cmd_resume(client: Client, message: Message) -> None:
         if not is_group_chat(message):
             return
@@ -775,7 +817,7 @@ def register_handlers() -> None:
                 text=f"❌ Resume nahi ho saka: `{exc}`\n\n{BRAND_TAG}",
             )
 
-    @bot.on_message(filters.command("stop"))
+    @bot.on_message(cmd("stop"))
     async def cmd_stop(client: Client, message: Message) -> None:
         if not is_group_chat(message):
             return
@@ -797,7 +839,7 @@ def register_handlers() -> None:
             text=f"{status_text}\n\n{BRAND_TAG}",
         )
 
-    @bot.on_message(filters.command("auth"))
+    @bot.on_message(cmd("auth"))
     async def cmd_auth(client: Client, message: Message) -> None:
         if not is_group_chat(message):
             return
@@ -827,7 +869,7 @@ def register_handlers() -> None:
             text=f"✅ User `{target_user_id}` ko is group ke liye **Authorized** kar diya gaya.\n\n{BRAND_TAG}",
         )
 
-    @bot.on_message(filters.command("unauth"))
+    @bot.on_message(cmd("unauth"))
     async def cmd_unauth(client: Client, message: Message) -> None:
         if not is_group_chat(message):
             return
@@ -948,6 +990,9 @@ def register_handlers() -> None:
     async def on_call_update(_: PyTgCalls, update: Update) -> None:
         if isinstance(update, StreamEnded):
             chat_id = update.chat_id
+            # A stream we just replaced (skip/next) can emit a late StreamEnded; ignore it.
+            if time.monotonic() - last_play_at[chat_id] < 3:
+                return
             log.info("Stream ended in chat=%s, moving to next track", chat_id)
             await play_next_in_chat(chat_id)
 
