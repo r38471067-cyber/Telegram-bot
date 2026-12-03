@@ -2,3 +2,4 @@ pyrofork==2.3.69
 tgcrypto==1.2.5
 py-tgcalls==2.3.3
 yt-dlp>=2026.11.23
+Pillow>=10.0

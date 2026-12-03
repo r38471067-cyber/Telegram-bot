@@ -379,6 +379,117 @@ def _download_thumbnail_sync(url: str, dest_path: Path) -> Optional[Path]:
         return None
 
 
+FLOWER_EMOJIS = ["🌼", "💐", "🌹", "🥀", "🌺", "🌷", "🌸", "💮", "🏵️", "🌻", "🍂", "🍁"]
+TAG_BATCH_SIZE = 12
+
+
+def emoji_mention(user_id: int, emoji: str) -> str:
+    return f"[{emoji}](tg://user?id={user_id})"
+
+
+def _load_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+    names = ["DejaVuSans-Bold.ttf", "FreeSansBold.ttf"] if bold else ["DejaVuSans.ttf", "FreeSans.ttf"]
+    for n in names:
+        for base in ("", "/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/truetype/freefont/"):
+            try:
+                return ImageFont.truetype(base + n, size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _fmt_dur(sec: Optional[int]) -> str:
+    if not sec:
+        return "LIVE"
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _render_modern_card_sync(src: Path, title: str, duration: Optional[int],
+                             media_type: str, brand: str) -> Optional[Path]:
+    """Blurred-glass now-playing card. Returns new path or None on failure."""
+    try:
+        from PIL import Image, ImageDraw, ImageFilter, ImageEnhance
+        W, H = 1280, 720
+        cover = Image.open(src).convert("RGB")
+        if abs(cover.width / cover.height - 4 / 3) < 0.02:  # yt hqdefault black bars
+            bar = cover.height // 8
+            cover = cover.crop((0, bar, cover.width, cover.height - bar))
+        bg = cover.resize((W, H), Image.LANCZOS).filter(ImageFilter.GaussianBlur(40))
+        bg = ImageEnhance.Brightness(bg).enhance(0.45)
+        bg = ImageEnhance.Color(bg).enhance(1.4)
+        card = bg.convert("RGBA")
+
+        # glass panel
+        panel = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        pd = ImageDraw.Draw(panel)
+        pd.rounded_rectangle((60, 60, W - 60, H - 60), 48, fill=(255, 255, 255, 38),
+                             outline=(255, 255, 255, 90), width=2)
+        card = Image.alpha_composite(card, panel)
+
+        # rounded cover with shadow
+        size = 480
+        side = min(cover.size)
+        l, t = (cover.width - side) // 2, (cover.height - side) // 2
+        art = cover.crop((l, t, l + side, t + side)).resize((size, size), Image.LANCZOS).convert("RGBA")
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size, size), 40, fill=255)
+        shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(shadow).rounded_rectangle((120, 150, 120 + size, 150 + size), 40, fill=(0, 0, 0, 170))
+        card = Image.alpha_composite(card, shadow.filter(ImageFilter.GaussianBlur(25)))
+        card.paste(art, (110, 120), mask)
+
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        x = 650
+        od.rounded_rectangle((x, 130, x + 230, 176), 23, fill=(255, 255, 255, 60))
+        bw = W - x - 100
+        od.rounded_rectangle((x, 540, x + bw, 550), 5, fill=(255, 255, 255, 70))
+        card = Image.alpha_composite(card, ov)
+        d = ImageDraw.Draw(card)
+        d.text((x + 22, 139), "NOW PLAYING", font=_load_font(24, True), fill="white")
+
+        # title, wrapped to 3 lines
+        tf = _load_font(50, True)
+        words, lines, cur = title.split(), [], ""
+        for w in words:
+            trial = (cur + " " + w).strip()
+            if d.textlength(trial, font=tf) <= W - x - 100:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = w
+        lines.append(cur)
+        if len(lines) > 3:
+            lines = lines[:3]
+            lines[2] = lines[2][:-1].rstrip() + "…"
+        y = 210
+        for ln in lines:
+            d.text((x, y), ln, font=tf, fill="white")
+            y += 66
+
+        d.text((x, 450), media_type.upper(), font=_load_font(28), fill=(255, 255, 255, 190))
+
+        # progress bar
+        by = 540
+        d.rounded_rectangle((x, by, x + 90, by + 10), 5, fill="white")
+        d.ellipse((x + 80, by - 7, x + 100, by + 17), fill="white")
+        sf = _load_font(24)
+        d.text((x, by + 28), "0:00", font=sf, fill=(255, 255, 255, 200))
+        dur = _fmt_dur(duration)
+        d.text((x + bw - d.textlength(dur, font=sf), by + 28), dur, font=sf, fill=(255, 255, 255, 200))
+        d.text((x, 600), brand, font=_load_font(26, True), fill=(255, 255, 255, 220))
+
+        out = src.with_suffix(".card.jpg")
+        card.convert("RGB").save(out, "JPEG", quality=92)
+        return out
+    except Exception:
+        log.exception("modern thumbnail render failed")
+        return None
+
+
 async def extract_track(query: str, is_video: bool, requested_by: int) -> Track:
     loop = asyncio.get_running_loop()
     opts = build_ytdl_opts(is_video=is_video)
@@ -563,6 +674,14 @@ async def send_now_playing_card(chat_id: int, track: Track) -> None:
         tmp_thumb = await loop.run_in_executor(
             None, _download_thumbnail_sync, track.thumbnail, candidate
         )
+        if tmp_thumb and tmp_thumb.exists():
+            card_path = await loop.run_in_executor(
+                None, _render_modern_card_sync, tmp_thumb, track.title,
+                track.duration_sec, track.media_type, BRAND_TAG,
+            )
+            if card_path:
+                tmp_thumb.unlink(missing_ok=True)
+                tmp_thumb = card_path
 
     if tmp_thumb and tmp_thumb.exists():
         try:
@@ -1029,8 +1148,8 @@ def register_handlers() -> None:
             u = m.user
             if not u or u.is_bot or u.is_deleted:
                 continue
-            batch.append(mention(u.id, u.first_name or "User"))
-            if len(batch) == 5:
+            batch.append(emoji_mention(u.id, FLOWER_EMOJIS[len(batch) % len(FLOWER_EMOJIS)]))
+            if len(batch) == TAG_BATCH_SIZE:
                 await flush(first)
                 first, batch = False, []
         if batch:

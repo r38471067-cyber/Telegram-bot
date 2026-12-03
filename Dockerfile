@@ -9,6 +9,7 @@ WORKDIR /app
 # ffmpeg aur basic dependencies install karein
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    fonts-dejavu-core \
     gcc \
     && rm -rf /var/lib/apt/lists/*
 
