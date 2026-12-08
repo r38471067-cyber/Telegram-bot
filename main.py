@@ -1078,6 +1078,8 @@ def register_handlers() -> None:
         group=1,
     )
     async def on_dm_song(client: Client, message: Message) -> None:
+        if os.getenv("DM_VIDEO_ENABLED", "0").lower() not in ("1", "true", "yes", "on"):
+            return
         user = message.from_user
         if not user or user.is_bot:
             return
