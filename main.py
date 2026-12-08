@@ -31,7 +31,7 @@ ensure_pyrogram_errors_compat()
 
 import yt_dlp
 from pyrogram import Client, filters, idle
-from pyrogram.enums import ChatMemberStatus, ChatType
+from pyrogram.enums import ChatAction, ChatMemberStatus, ChatType
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream, StreamEnded, Update, VideoQuality
@@ -381,6 +381,56 @@ def _download_thumbnail_sync(url: str, dest_path: Path) -> Optional[Path]:
 
 FLOWER_EMOJIS = ["🌼", "💐", "🌹", "🥀", "🌺", "🌷", "🌸", "💮", "🏵️", "🌻", "🍂", "🍁"]
 TAG_BATCH_SIZE = 12
+
+
+# ==================== DM SONG DELIVERY (MP4 ONLY, NO BRANDING) ====================
+WELCOME_TEXT = (
+    "✦ WELCOME TO 'EPIC INDIA' ✦\n"
+    "♪ Send The Name Of Song ♪\n"
+    "➡️ I'll Get It To You In Seconds ⬅️"
+)
+THANKS_TEXT = "thank you 😌"
+DM_MAX_BYTES = 49 * 1024 * 1024
+WELCOMED_PATH = DATA_DIR / "welcomed_users.json"
+_welcomed: set[int] = set()
+try:
+    _welcomed = set(json.loads(WELCOMED_PATH.read_text(encoding="utf-8")))
+except Exception:
+    _welcomed = set()
+
+
+def _mark_welcomed(user_id: int) -> None:
+    _welcomed.add(user_id)
+    try:
+        WELCOMED_PATH.write_text(json.dumps(sorted(_welcomed)), encoding="utf-8")
+    except Exception:
+        log.exception("welcomed_users save failed")
+
+
+def _download_mp4_sync(query: str) -> tuple[Path, str]:
+    out_dir = DATA_DIR / "dm_downloads"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    opts = build_ytdl_opts(is_video=True)
+    opts.update(
+        {
+            "format": (
+                "best[ext=mp4][height<=480][filesize<48M]/best[ext=mp4][height<=360]/"
+                "bestvideo[ext=mp4][height<=480]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            ),
+            "merge_output_format": "mp4",
+            "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
+        }
+    )
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(query, download=True)
+        if info and info.get("entries"):
+            info = next((e for e in info["entries"] if e), None)
+        if not info:
+            raise RuntimeError("Koi result nahi mila.")
+        path = Path(ydl.prepare_filename(info)).with_suffix(".mp4")
+        if not path.exists():
+            raise RuntimeError("MP4 file nahi ban saki.")
+        return path, str(info.get("title") or "")
 
 
 def emoji_mention(user_id: int, emoji: str) -> str:
@@ -1022,6 +1072,45 @@ def register_handlers() -> None:
         except Exception:
             log.exception("cookies save failed")
             await message.reply_text("Cookies save nahi hui, logs dekho.")
+
+    @bot.on_message(
+        filters.private & filters.text & ~filters.command(["add", "play", "vplay"]) & ~filters.me,
+        group=1,
+    )
+    async def on_dm_song(client: Client, message: Message) -> None:
+        user = message.from_user
+        if not user or user.is_bot:
+            return
+        if user.id == get_owner_id() and user.id in _awaiting_cookies:
+            return
+        text = (message.text or "").strip()
+        first_time = user.id not in _welcomed
+        if first_time:
+            _mark_welcomed(user.id)
+        is_start = text.lower().startswith("/start")
+        if first_time or is_start:
+            await message.reply_text(WELCOME_TEXT)
+        if is_start or not text or text.startswith("/"):
+            return
+        path: Optional[Path] = None
+        try:
+            await client.send_chat_action(message.chat.id, ChatAction.UPLOAD_VIDEO)
+            loop = asyncio.get_running_loop()
+            path, _title = await loop.run_in_executor(None, _download_mp4_sync, text)
+            if path.stat().st_size > DM_MAX_BYTES:
+                await message.reply_text("Ye song bahut bada hai, koi aur naam try karo.")
+                return
+            await client.send_video(message.chat.id, str(path), supports_streaming=True)
+            await client.send_message(message.chat.id, THANKS_TEXT)
+        except Exception as exc:
+            log.exception("dm song failed")
+            await message.reply_text(f"Song nahi mila, dobara try karo. ({str(exc)[:100]})")
+        finally:
+            if path:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
     @bot.on_message(cmd("play"))
     async def cmd_play(client: Client, message: Message) -> None:
