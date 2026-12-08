@@ -390,7 +390,7 @@ WELCOME_TEXT = (
     "➡️ I'll Get It To You In Seconds ⬅️"
 )
 THANKS_TEXT = "thank you 😌"
-DM_MAX_BYTES = 49 * 1024 * 1024
+DM_MAX_BYTES = 1900 * 1024 * 1024  # MTProto (pyrogram) upload limit is 2GB
 WELCOMED_PATH = DATA_DIR / "welcomed_users.json"
 _welcomed: set[int] = set()
 try:
@@ -414,8 +414,8 @@ def _download_mp4_sync(query: str) -> tuple[Path, str]:
     opts.update(
         {
             "format": (
-                "best[ext=mp4][height<=480][filesize<48M]/best[ext=mp4][height<=360]/"
-                "bestvideo[ext=mp4][height<=480]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                "best[ext=mp4][height<=720]/"
+                "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4]/best"
             ),
             "merge_output_format": "mp4",
             "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
@@ -430,7 +430,10 @@ def _download_mp4_sync(query: str) -> tuple[Path, str]:
         path = Path(ydl.prepare_filename(info)).with_suffix(".mp4")
         if not path.exists():
             raise RuntimeError("MP4 file nahi ban saki.")
-        return path, str(info.get("title") or "")
+        title = re.sub(r'[\\/:*?"<>|]+', " ", str(info.get("title") or path.stem)).strip() or path.stem
+        named = path.with_name(title[:100] + ".mp4")
+        path.rename(named)
+        return named, title
 
 
 def emoji_mention(user_id: int, emoji: str) -> str:
@@ -1078,6 +1081,8 @@ def register_handlers() -> None:
         group=1,
     )
     async def on_dm_song(client: Client, message: Message) -> None:
+        if os.getenv("DM_VIDEO_ENABLED", "1").lower() not in ("1", "true", "yes", "on"):
+            return
         user = message.from_user
         if not user or user.is_bot:
             return
@@ -1094,13 +1099,13 @@ def register_handlers() -> None:
             return
         path: Optional[Path] = None
         try:
-            await client.send_chat_action(message.chat.id, ChatAction.UPLOAD_VIDEO)
+            await client.send_chat_action(message.chat.id, ChatAction.UPLOAD_DOCUMENT)
             loop = asyncio.get_running_loop()
             path, _title = await loop.run_in_executor(None, _download_mp4_sync, text)
             if path.stat().st_size > DM_MAX_BYTES:
                 await message.reply_text("Ye song bahut bada hai, koi aur naam try karo.")
                 return
-            await client.send_video(message.chat.id, str(path), supports_streaming=True)
+            await client.send_document(message.chat.id, str(path), force_document=True)
             await client.send_message(message.chat.id, THANKS_TEXT)
         except Exception as exc:
             log.exception("dm song failed")
