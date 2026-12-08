@@ -1468,6 +1468,25 @@ def register_handlers() -> None:
 
 
 # ==================== LIFECYCLE & RUNNER ====================
+async def start_with_floodwait(client_obj: Client, label: str) -> None:
+    """Start a client; on Telegram FloodWait, sleep it out instead of crashing
+    (a crash loop re-logins on every restart and keeps extending the ban)."""
+    from pyrogram.errors import FloodWait
+
+    while True:
+        try:
+            await client_obj.start()
+            return
+        except FloodWait as exc:
+            wait = int(getattr(exc, "value", 0) or 60) + 5
+            log.warning("%s login FloodWait: sleeping %ss", label, wait)
+            try:
+                await client_obj.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(wait)
+
+
 async def run_services() -> None:
     global bot, assistant, calls
 
@@ -1490,8 +1509,8 @@ async def run_services() -> None:
     register_handlers()
 
     try:
-        await bot.start()
-        await assistant.start()
+        await start_with_floodwait(bot, "bot")
+        await start_with_floodwait(assistant, "assistant")
         await calls.start()
         me = await bot.get_me()
         log.info("Epic Music Bot online as @%s", me.username or me.first_name)
@@ -1507,6 +1526,8 @@ async def run_services() -> None:
             if client_obj is not None:
                 try:
                     await client_obj.stop()
+                except ConnectionError:
+                    pass
                 except Exception:
                     log.exception("Client stop karte waqt error aaya")
         auth_store.close()
