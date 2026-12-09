@@ -1520,9 +1520,11 @@ async def run_services() -> None:
     register_handlers()
 
     try:
-        await start_with_floodwait(bot, "bot")
+        # Start assistant + calls BEFORE the bot, so no /play update can arrive
+        # while PyTgCalls is not yet running (ClientNotStarted).
         await start_with_floodwait(assistant, "assistant")
         await calls.start()
+        await start_with_floodwait(bot, "bot")
         me = await bot.get_me()
         log.info("Epic Music Bot online as @%s", me.username or me.first_name)
         await idle()
