@@ -1471,12 +1471,23 @@ def register_handlers() -> None:
 async def start_with_floodwait(client_obj: Client, label: str) -> None:
     """Start a client; on Telegram FloodWait, sleep it out instead of crashing
     (a crash loop re-logins on every restart and keeps extending the ban)."""
-    from pyrogram.errors import FloodWait
+    from pyrogram.errors import AuthKeyDuplicated, FloodWait
 
     while True:
         try:
             await client_obj.start()
             return
+        except AuthKeyDuplicated:
+            log.error(
+                "%s: AUTH_KEY_DUPLICATED - yeh session kisi doosri jagah chal raha hai. "
+                "Doosra instance band karein ya naya session string banayein. 60s baad retry.",
+                label,
+            )
+            try:
+                await client_obj.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(60)
         except FloodWait as exc:
             wait = int(getattr(exc, "value", 0) or 60) + 5
             log.warning("%s login FloodWait: sleeping %ss", label, wait)
