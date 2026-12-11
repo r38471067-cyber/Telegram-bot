@@ -436,6 +436,37 @@ def _download_mp4_sync(query: str) -> tuple[Path, str]:
         return named, title
 
 
+def _download_mp3_sync(query: str) -> tuple[Path, str]:
+    out_dir = DATA_DIR / "dm_downloads"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    opts = build_ytdl_opts(is_video=False)
+    opts.update(
+        {
+            "format": "bestaudio/best",
+            "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
+            ],
+        }
+    )
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(query, download=True)
+        if info and info.get("entries"):
+            info = next((e for e in info["entries"] if e), None)
+        if not info:
+            raise RuntimeError("Koi result nahi mila.")
+        path = out_dir / f"{info['id']}.mp3"
+        if not path.exists():
+            raise RuntimeError("MP3 file nahi ban saki.")
+        title = re.sub(r'[\\/:*?"<>|]+', " ", str(info.get("title") or path.stem)).strip() or path.stem
+        named = path.with_name(title[:100] + ".mp3")
+        path.rename(named)
+        return named, title
+
+
+dm_pending: dict[tuple[int, int], str] = {}
+
+
 def emoji_mention(user_id: int, emoji: str) -> str:
     return f"[{emoji}](tg://user?id={user_id})"
 
@@ -1097,20 +1128,59 @@ def register_handlers() -> None:
             await message.reply_text(WELCOME_TEXT)
         if is_start or not text or text.startswith("/"):
             return
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🎵 MP3 (Song)", callback_data="dm:mp3"),
+                    InlineKeyboardButton("🎬 MP4 (Video Song)", callback_data="dm:mp4"),
+                ]
+            ]
+        )
+        sent = await message.reply_text(f"🔎 {text[:200]}\n\nFormat chuno:", reply_markup=kb)
+        dm_pending[(sent.chat.id, sent.id)] = text
+
+    @bot.on_callback_query(filters.regex(r"^dm:(mp3|mp4)$"))
+    async def on_dm_format(client: Client, query: CallbackQuery) -> None:
+        msg = query.message
+        if not msg:
+            return
+        key = (msg.chat.id, msg.id)
+        text = dm_pending.pop(key, None)
+        if not text:
+            await query.answer("Request expire ho gayi, dobara bhejo.", show_alert=True)
+            return
+        fmt = query.data.split(":")[1]
+        await query.answer()
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        processing = await client.send_message(msg.chat.id, "processing your query...")
         path: Optional[Path] = None
         try:
-            await client.send_chat_action(message.chat.id, ChatAction.UPLOAD_DOCUMENT)
             loop = asyncio.get_running_loop()
-            path, _title = await loop.run_in_executor(None, _download_mp4_sync, text)
+            if fmt == "mp3":
+                await client.send_chat_action(msg.chat.id, ChatAction.UPLOAD_AUDIO)
+                path, title = await loop.run_in_executor(None, _download_mp3_sync, text)
+            else:
+                await client.send_chat_action(msg.chat.id, ChatAction.UPLOAD_DOCUMENT)
+                path, title = await loop.run_in_executor(None, _download_mp4_sync, text)
             if path.stat().st_size > DM_MAX_BYTES:
-                await message.reply_text("Ye song bahut bada hai, koi aur naam try karo.")
+                await client.send_message(msg.chat.id, "Ye song bahut bada hai, koi aur naam try karo.")
                 return
-            await client.send_document(message.chat.id, str(path), force_document=True)
-            await client.send_message(message.chat.id, THANKS_TEXT)
+            if fmt == "mp3":
+                await client.send_audio(msg.chat.id, str(path), title=title)
+            else:
+                await client.send_document(msg.chat.id, str(path), force_document=True)
+            await client.send_message(msg.chat.id, THANKS_TEXT)
         except Exception as exc:
             log.exception("dm song failed")
-            await message.reply_text(f"Song nahi mila, dobara try karo. ({str(exc)[:100]})")
+            await client.send_message(msg.chat.id, f"Song nahi mila, dobara try karo. ({str(exc)[:100]})")
         finally:
+            try:
+                await processing.delete()
+            except Exception:
+                pass
             if path:
                 try:
                     path.unlink()
