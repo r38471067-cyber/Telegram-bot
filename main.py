@@ -31,6 +31,7 @@ ensure_pyrogram_errors_compat()
 
 import yt_dlp
 from pyrogram import Client, filters, idle
+from pyrogram.errors import FloodWait, InputUserDeactivated, PeerIdInvalid, UserIsBlocked
 from pyrogram.enums import ChatAction, ChatMemberStatus, ChatType
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pytgcalls import PyTgCalls
@@ -407,6 +408,35 @@ def _mark_welcomed(user_id: int) -> None:
         WELCOMED_PATH.write_text(json.dumps(sorted(_welcomed)), encoding="utf-8")
     except Exception:
         log.exception("welcomed_users save failed")
+
+
+USERS_PATH = DATA_DIR / "dm_users.json"
+_dm_users: dict[str, dict] = {}
+try:
+    _dm_users = json.loads(USERS_PATH.read_text(encoding="utf-8"))
+except Exception:
+    _dm_users = {}
+
+
+def _save_dm_users() -> None:
+    try:
+        tmp = USERS_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_dm_users, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(USERS_PATH)
+    except Exception:
+        log.exception("dm_users save failed")
+
+
+def _track_dm_user(user) -> None:
+    key = str(user.id)
+    if key in _dm_users:
+        return
+    _dm_users[key] = {
+        "name": " ".join(x for x in (user.first_name, user.last_name) if x) or "User",
+        "username": user.username or "",
+        "first_seen": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+    }
+    _save_dm_users()
 
 
 def _download_mp4_sync(query: str) -> tuple[Path, str]:
@@ -1109,6 +1139,58 @@ def register_handlers() -> None:
     assert bot is not None
     assert calls is not None
 
+    @bot.on_message(filters.private & ~filters.me, group=-1)
+    async def track_dm_users(client: Client, message: Message) -> None:
+        if message.from_user and not message.from_user.is_bot:
+            _track_dm_user(message.from_user)
+        message.continue_propagation()
+
+    @bot.on_message(filters.private & filters.command("users") & once)
+    async def cmd_users(client: Client, message: Message) -> None:
+        if not message.from_user or message.from_user.id != get_owner_id():
+            return
+        if not _dm_users:
+            await message.reply_text("Abhi koi user nahi hai.")
+            return
+        lines = [f"👥 Total users: {len(_dm_users)}\n"]
+        for i, (uid, u) in enumerate(_dm_users.items(), 1):
+            uname = f" @{u['username']}" if u.get("username") else ""
+            lines.append(f"{i}. {u['name']}{uname} ({uid}) — {u['first_seen']}")
+        text = "\n".join(lines)
+        for i in range(0, len(text), 4000):
+            await message.reply_text(text[i:i + 4000])
+
+    @bot.on_message(filters.private & filters.command("broadcast") & once)
+    async def cmd_broadcast(client: Client, message: Message) -> None:
+        if not message.from_user or message.from_user.id != get_owner_id():
+            return
+        parts = (message.text or "").split(None, 1)
+        note = parts[1].strip() if len(parts) > 1 else ""
+        if not note:
+            await message.reply_text("Use: /broadcast your note")
+            return
+        sent = failed = 0
+        for uid in list(_dm_users):
+            try:
+                await client.send_message(int(uid), note)
+                sent += 1
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value + 1)
+                try:
+                    await client.send_message(int(uid), note)
+                    sent += 1
+                except Exception:
+                    failed += 1
+            except (UserIsBlocked, InputUserDeactivated, PeerIdInvalid):
+                _dm_users.pop(uid, None)
+                failed += 1
+            except Exception:
+                log.exception("broadcast to %s failed", uid)
+                failed += 1
+            await asyncio.sleep(0.05)
+        _save_dm_users()
+        await message.reply_text(f"📣 Broadcast done. Sent: {sent}, Failed/removed: {failed}")
+
     @bot.on_message(filters.private & filters.command("add") & once)
     async def cmd_add(client: Client, message: Message) -> None:
         owner = get_owner_id()
@@ -1125,7 +1207,7 @@ def register_handlers() -> None:
             "Bhejne ke baad apna message delete kar dena."
         )
 
-    @bot.on_message(filters.private & (filters.document | filters.text) & ~filters.command(["add"]) & once)
+    @bot.on_message(filters.private & (filters.document | filters.text) & ~filters.command(["add", "users", "broadcast"]) & once)
     async def on_cookie_payload(client: Client, message: Message) -> None:
         owner = get_owner_id()
         if not owner or not message.from_user or message.from_user.id != owner:
@@ -1152,7 +1234,7 @@ def register_handlers() -> None:
             await message.reply_text("Cookies save nahi hui, logs dekho.")
 
     @bot.on_message(
-        filters.private & filters.text & ~filters.command(["add", "play", "vplay"]) & ~filters.me,
+        filters.private & filters.text & ~filters.command(["add", "play", "vplay", "users", "broadcast"]) & ~filters.me,
         group=1,
     )
     async def on_dm_song(client: Client, message: Message) -> None:
