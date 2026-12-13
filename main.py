@@ -385,9 +385,11 @@ TAG_BATCH_SIZE = 12
 
 # ==================== DM SONG DELIVERY (MP4 ONLY, NO BRANDING) ====================
 WELCOME_TEXT = (
-    "✦ WELCOME TO 'EPIC INDIA' ✦\n"
-    "♪ Send The Name Of Song ♪\n"
-    "➡️ I'll Get It To You In Seconds ⬅️"
+    "✦ WELCOME TO EPIC INDIA ✦\n\n"
+    "🎧 Your personal music companion.\n"
+    "Just send me the name of any song, and I'll deliver it to you in seconds — "
+    "as a high-quality MP3 or a Telegram video.\n\n"
+    "✨ Try it now: type a song name below."
 )
 THANKS_TEXT = "thank you 😌"
 DM_MAX_BYTES = 1900 * 1024 * 1024  # MTProto (pyrogram) upload limit is 2GB
@@ -434,6 +436,49 @@ def _download_mp4_sync(query: str) -> tuple[Path, str]:
         named = path.with_name(title[:100] + ".mp4")
         path.rename(named)
         return named, title
+
+
+def _make_logo_png(dest: Path, width: int) -> Path:
+    from PIL import Image, ImageDraw
+    text = "@epic_india"
+    font = _load_font(max(18, width // 28), bold=True)
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    l, t, r, b = probe.textbbox((0, 0), text, font=font)
+    pad = 10
+    w, h = r - l + pad * 2 + 6, b - t + pad * 2
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, w - 1, h - 1), h // 2, fill=(0, 0, 0, 120), outline=(255, 153, 51, 230), width=2)
+    d.text((pad + 3 - l, pad - t), text, font=font, fill=(255, 255, 255, 235))
+    img.save(dest)
+    return dest
+
+
+def _brand_video_sync(src: Path) -> tuple[Path, int, int, int]:
+    """Overlay @epic_india logo top-right, re-encode as Telegram-friendly video."""
+    import subprocess
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height:format=duration", "-of", "json", str(src)],
+        capture_output=True, text=True, check=True,
+    )
+    info = json.loads(probe.stdout)
+    width = int(info["streams"][0]["width"])
+    height = int(info["streams"][0]["height"])
+    duration = int(float(info.get("format", {}).get("duration") or 0))
+    logo = _make_logo_png(src.with_suffix(".logo.png"), width)
+    out = src.with_name(src.stem + ".branded.mp4")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-i", str(logo),
+             "-filter_complex", "[0:v][1:v]overlay=W-w-16:16:format=auto,format=yuv420p[v]",
+             "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+             "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(out)],
+            capture_output=True, check=True,
+        )
+    finally:
+        logo.unlink(missing_ok=True)
+    return out, width, height, duration
 
 
 def _download_mp3_sync(query: str) -> tuple[Path, str]:
@@ -704,6 +749,33 @@ def build_now_playing_keyboard(paused: bool = False) -> InlineKeyboardMarkup:
 
 
 # ==================== PERMISSIONS & MESSAGE HELPERS ====================
+async def invite_assistant(client: Client, chat) -> tuple[bool, str]:
+    """Bot makes an invite link and the assistant account joins the group with it."""
+    from pyrogram.errors import UserAlreadyParticipant
+    try:
+        a_me = await assistant.get_me()
+        try:
+            await client.get_chat_member(chat.id, a_me.id)
+            return True, "✅ Assistant is already in this group. Use /play <song> to start."
+        except Exception:
+            pass
+        try:
+            link = chat.username and f"https://t.me/{chat.username}" or await client.export_chat_invite_link(chat.id)
+        except Exception:
+            return False, (
+                "👋 Thanks for adding me! Please make me an admin with the "
+                "\"Invite users via link\" permission, and I'll invite my assistant automatically."
+            )
+        try:
+            await assistant.join_chat(link)
+        except UserAlreadyParticipant:
+            pass
+        return True, "✅ Assistant joined the group. Use /play <song> to start."
+    except Exception as exc:
+        log.exception("invite_assistant failed chat=%s", getattr(chat, "id", None))
+        return False, f"⚠️ I couldn't invite my assistant automatically ({str(exc)[:80]})."
+
+
 def is_group_chat(message: Optional[Message]) -> bool:
     return bool(
         message
@@ -1163,7 +1235,7 @@ def register_handlers() -> None:
                 await client.send_chat_action(msg.chat.id, ChatAction.UPLOAD_AUDIO)
                 path, title = await loop.run_in_executor(None, _download_mp3_sync, text)
             else:
-                await client.send_chat_action(msg.chat.id, ChatAction.UPLOAD_DOCUMENT)
+                await client.send_chat_action(msg.chat.id, ChatAction.UPLOAD_VIDEO)
                 path, title = await loop.run_in_executor(None, _download_mp4_sync, text)
             if path.stat().st_size > DM_MAX_BYTES:
                 await client.send_message(msg.chat.id, "Ye song bahut bada hai, koi aur naam try karo.")
@@ -1171,7 +1243,16 @@ def register_handlers() -> None:
             if fmt == "mp3":
                 await client.send_audio(msg.chat.id, str(path), title=title)
             else:
-                await client.send_document(msg.chat.id, str(path), force_document=True)
+                src = path
+                path, vw, vh, vdur = await loop.run_in_executor(None, _brand_video_sync, src)
+                src.unlink(missing_ok=True)
+                if path.stat().st_size > DM_MAX_BYTES:
+                    await client.send_message(msg.chat.id, "Ye song bahut bada hai, koi aur naam try karo.")
+                    return
+                await client.send_video(
+                    msg.chat.id, str(path), caption=title, width=vw, height=vh,
+                    duration=vdur, supports_streaming=True, file_name=title[:100] + ".mp4",
+                )
             await client.send_message(msg.chat.id, THANKS_TEXT)
         except Exception as exc:
             log.exception("dm song failed")
@@ -1186,6 +1267,26 @@ def register_handlers() -> None:
                     path.unlink()
                 except OSError:
                     pass
+
+    @bot.on_chat_member_updated(filters.group)
+    async def on_bot_added(client: Client, update) -> None:
+        new = update.new_chat_member
+        me = await client.get_me()
+        if not new or not new.user or new.user.id != me.id:
+            return
+        if new.status not in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
+            return
+        if update.old_chat_member and update.old_chat_member.status in (
+            ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR
+        ):
+            return
+        chat = update.chat
+        auth_store.register_group(chat.id)
+        ok, note = await invite_assistant(client, chat)
+        try:
+            await client.send_message(chat.id, note)
+        except Exception:
+            log.exception("on_bot_added notify failed")
 
     @bot.on_message(cmd("play"))
     async def cmd_play(client: Client, message: Message) -> None:
