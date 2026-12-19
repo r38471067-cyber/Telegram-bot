@@ -380,9 +380,9 @@ def _download_thumbnail_sync(url: str, dest_path: Path) -> Optional[Path]:
         return None
 
 
-FLOWER_EMOJIS = ["🌼", "💐", "🌹", "🥀", "🌺", "🌷", "🌸", "💮", "🏵️", "🌻", "🍂", "🍁"]
-TAG_BATCH_SIZE = 12
-TAG_ALL_MAX_MENTIONS = 90  # Telegram: max 100 entities per message
+FLOWER_EMOJIS = ["💐", "🌹", "🥀", "🌺", "🌷", "🌸", "💮", "🏵️", "🌻", "🌼", "🍂", "🍁", "🍄", "🌴", "🌴", "🌵", "🪴", "🍀", "☘️", "🍃", "🌿", "🌱", "🌾", "🏜️", "🏞️", "🌋", "⭐", "⚡", "🌟", "💫", "🌙"]
+# Ek message mein utne members tag hote hain jitne emojis hain.
+TAG_BATCH_SIZE = len(FLOWER_EMOJIS)
 
 
 # ==================== DM SONG DELIVERY (MP4 ONLY, NO BRANDING) ====================
@@ -1572,28 +1572,28 @@ def register_handlers() -> None:
         if not text and not original:
             await message.reply_text(f"Usage: `/all <text>` ya kisi text/media/file ko reply karke `/all`.\n\n{BRAND_TAG}")
             return
-        # Ek hi visible 💌; baaki members invisible mentions (U+2063) se tag hote hain.
-        header = f"💌 {text}" if text else "💌"
+        header = f"📢 {text}\n\n" if text else "📢 "
         batch: list = []
 
-        async def flush() -> None:
-            body = header + "".join(batch)
+        async def flush(first: bool) -> None:
+            body = (header if first else "📢 ") + " ".join(batch)
             try:
                 await client.send_message(chat_id, body, reply_to_message_id=target_id)
             except Exception:
                 log.exception("tag-all send failed in chat=%s", chat_id)
             await asyncio.sleep(2)
 
+        first = True
         async for m in client.get_chat_members(chat_id):
             u = m.user
             if not u or u.is_bot or u.is_deleted:
                 continue
-            batch.append(f"[\u2063](tg://user?id={u.id})")
-            if len(batch) == TAG_ALL_MAX_MENTIONS:
-                await flush()
-                batch = []
+            batch.append(emoji_mention(u.id, FLOWER_EMOJIS[len(batch) % len(FLOWER_EMOJIS)]))
+            if len(batch) == TAG_BATCH_SIZE:
+                await flush(first)
+                first, batch = False, []
         if batch:
-            await flush()
+            await flush(first)
 
     @bot.on_message(cmd("stream"))
     async def cmd_stream(client: Client, message: Message) -> None:
