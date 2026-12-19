@@ -382,6 +382,7 @@ def _download_thumbnail_sync(url: str, dest_path: Path) -> Optional[Path]:
 
 FLOWER_EMOJIS = ["🌼", "💐", "🌹", "🥀", "🌺", "🌷", "🌸", "💮", "🏵️", "🌻", "🍂", "🍁"]
 TAG_BATCH_SIZE = 12
+TAG_ALL_MAX_MENTIONS = 90  # Telegram: max 100 entities per message
 
 
 # ==================== DM SONG DELIVERY (MP4 ONLY, NO BRANDING) ====================
@@ -1571,28 +1572,82 @@ def register_handlers() -> None:
         if not text and not original:
             await message.reply_text(f"Usage: `/all <text>` ya kisi text/media/file ko reply karke `/all`.\n\n{BRAND_TAG}")
             return
-        header = f"📢 {text}\n\n" if text else "📢 "
+        # Ek hi visible 💌; baaki members invisible mentions (U+2063) se tag hote hain.
+        header = f"💌 {text}" if text else "💌"
         batch: list = []
 
-        async def flush(first: bool) -> None:
-            body = (header if first else "📢 ") + " ".join(batch)
+        async def flush() -> None:
+            body = header + "".join(batch)
             try:
                 await client.send_message(chat_id, body, reply_to_message_id=target_id)
             except Exception:
                 log.exception("tag-all send failed in chat=%s", chat_id)
             await asyncio.sleep(2)
 
-        first = True
         async for m in client.get_chat_members(chat_id):
             u = m.user
             if not u or u.is_bot or u.is_deleted:
                 continue
-            batch.append(emoji_mention(u.id, FLOWER_EMOJIS[len(batch) % len(FLOWER_EMOJIS)]))
-            if len(batch) == TAG_BATCH_SIZE:
-                await flush(first)
-                first, batch = False, []
+            batch.append(f"[\u2063](tg://user?id={u.id})")
+            if len(batch) == TAG_ALL_MAX_MENTIONS:
+                await flush()
+                batch = []
         if batch:
-            await flush(first)
+            await flush()
+
+    @bot.on_message(cmd("stream"))
+    async def cmd_stream(client: Client, message: Message) -> None:
+        if not is_group_chat(message):
+            await message.reply_text(f"Ye command sirf group mein kaam karegi.\n\n{BRAND_TAG}")
+            return
+        chat_id = message.chat.id
+        user_id = message.from_user.id if message.from_user else 0
+        src = message.reply_to_message or message
+        media = (src.audio or src.voice or src.video or src.video_note
+                 or src.animation or src.document)
+        if not media or (src.document and not (src.document.mime_type or "").startswith(("audio/", "video/"))):
+            await message.reply_text(
+                f"Usage: kisi audio / voice note / video ko reply karke `/stream` likho.\n\n{BRAND_TAG}"
+            )
+            return
+        is_video = bool(src.video or src.video_note or src.animation
+                        or (src.document and (src.document.mime_type or "").startswith("video/")))
+        auth_store.register_group(chat_id)
+        await delete_command_message(message)
+        status = await client.send_message(chat_id, "⬇️ Media download ho raha hai...")
+        try:
+            cache = DATA_DIR / "audio_cache"
+            cache.mkdir(parents=True, exist_ok=True)
+            for old in sorted(cache.glob("*"), key=lambda f: f.stat().st_mtime)[:-15]:
+                old.unlink(missing_ok=True)
+            path = await client.download_media(src, file_name=str(cache) + "/")
+            if not path:
+                raise RuntimeError("Download fail hua.")
+        except Exception as exc:
+            log.exception("stream download failed chat=%s", chat_id)
+            await status.edit_text(f"❌ Media download nahi hua: `{exc}`\n\n{BRAND_TAG}")
+            return
+        title = (getattr(media, "title", None) or getattr(media, "file_name", None)
+                 or ("Voice Note" if src.voice else "Telegram Media"))
+        track = Track(
+            title=str(title), stream_url=str(path), is_video=is_video, requested_by=user_id,
+            requested_name=message.from_user.first_name if message.from_user else "",
+            duration_sec=getattr(media, "duration", None),
+        )
+        async with chat_locks[chat_id]:
+            is_idle = now_playing[chat_id] is None and len(queues[chat_id]) == 0
+            queues[chat_id].append(track)
+            position = len(queues[chat_id])
+        if is_idle:
+            try:
+                await status.delete()
+            except Exception:
+                pass
+            await play_next_in_chat(chat_id)
+        else:
+            await status.edit_text(
+                f"➕ **Queue #{position} mein add hua ({track.media_type}):** {track.title}\n\n{BRAND_TAG}"
+            )
 
     @bot.on_callback_query(filters.regex(r"^ctrl:"))
     async def on_control_callback(client: Client, query: CallbackQuery) -> None:

@@ -119,5 +119,6 @@ If you want to keep a snapshot in Git, you can manually commit `auth_backup.json
 @epic_india
 ## Moderation & Tag-All (admins only)
 - `/ban`, `/unban`, `/kick`, `/mute`, `/unmute` — target by reply, mention, `user_id` or `@username`.
-- `/all <text>` — tags all members in batches, replying to the original message; reply to any text/media/file with `/all` to tag under it.
+- `/all <text>` — shows a single 💌; all members are tagged invisibly behind it (up to 90 per message), replying to the original message. Reply to any text/media/file with `/all` to tag under it.
+- `/stream` — reply to an audio / voice note / video with `/stream` to play it in the voice chat.
 - Now Playing card shows **Requested by:** with a clickable mention.
